@@ -1,8 +1,10 @@
 
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
   "version": 2,
+  "fluid": true,
   "functions": {
-    "local.py": {
+    "app.py": {
       "maxDuration": 15
     }
   }
