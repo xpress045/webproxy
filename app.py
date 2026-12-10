@@ -12,7 +12,7 @@ app = Flask(__name__)
 
 sessions = {}
 
-HOME = "https://www.google.com/"
+HOME = "https://www.startpage.com/"
 
 HTML = """
 <!DOCTYPE html>
