@@ -1,3 +1,6 @@
-Flask
+
+flask
 requests
 beautifulsoup4
+flask-sock
+websocket-client
