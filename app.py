@@ -2,17 +2,207 @@
 from flask import Flask, request, Response, redirect
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlparse, quote, urlencode
+from urllib.parse import (
+    urljoin, urlparse, quote, urlencode,
+    parse_qsl, urlunparse
+)
 import socket
 import ipaddress
 import re
 import uuid
+import json
+import base64
 
 app = Flask(__name__)
 
 sessions = {}
 
 HOME = "https://www.startpage.com/do/mypage.pl?prfe=9b706ede041a0ad0a9fe8fae9a602ee0d9471859ced1c11030908424d7204778948bf75accb9e95f847a4afba996effb7b67f3a527997fba1311aa09fea980becabe97928431b84e4580e0e2718f1cfa"
+
+
+# --------------------------------------------------
+# JAVASCRIPT COMPATIBILITY LAYER
+# --------------------------------------------------
+
+JS_SHIM = r"""
+(function () {
+    "use strict";
+
+    if (window.__PYPROXY_INSTALLED__) return;
+    window.__PYPROXY_INSTALLED__ = true;
+
+    const upstreamBase = document.currentScript &&
+        document.currentScript.dataset.base;
+
+    const base = upstreamBase || window.__PYPROXY_BASE__ ||
+        document.baseURI;
+
+    window.__PYPROXY_BASE__ = base;
+
+    function resolveURL(value) {
+        const url = new URL(value, window.__PYPROXY_BASE__);
+
+        if (!["http:", "https:"].includes(url.protocol)) {
+            return value;
+        }
+
+        // Already a local proxy endpoint.
+        if (
+            url.origin === location.origin &&
+            (
+                url.pathname === "/request" ||
+                url.pathname === "/fetch" ||
+                url.pathname === "/submit"
+            )
+        ) {
+            return value;
+        }
+
+        return "/request?url=" + encodeURIComponent(url.href);
+    }
+
+    function encodeHeaders(headers) {
+        const object = {};
+
+        new Headers(headers || {}).forEach((value, key) => {
+            object[key] = value;
+        });
+
+        const json = JSON.stringify(object);
+
+        return btoa(
+            unescape(encodeURIComponent(json))
+        );
+    }
+
+    // --------------------------------------------------
+    // FETCH SUPPORT
+    // --------------------------------------------------
+
+    const originalFetch = window.fetch.bind(window);
+
+    window.fetch = async function (input, init = {}) {
+        let url;
+        let method;
+        let headers;
+        let body;
+
+        if (input instanceof Request) {
+            url = input.url;
+            method = init.method || input.method;
+            headers = new Headers(input.headers);
+
+            if (init.headers) {
+                new Headers(init.headers).forEach((v, k) => {
+                    headers.set(k, v);
+                });
+            }
+
+            if (init.body !== undefined) {
+                body = init.body;
+            } else if (!["GET", "HEAD"].includes(method.toUpperCase())) {
+                body = await input.clone().arrayBuffer();
+            }
+        } else {
+            url = input instanceof URL ? input.href : String(input);
+            method = init.method || "GET";
+            headers = new Headers(init.headers || {});
+            body = init.body;
+        }
+
+        const target = resolveURL(url);
+
+        if (target === url && !/^https?:/i.test(url)) {
+            return originalFetch(input, init);
+        }
+
+        const proxyHeaders = encodeHeaders(headers);
+
+        const options = {
+            method: method,
+            headers: {
+                "X-PyProxy-Headers": proxyHeaders
+            },
+            redirect: "follow"
+        };
+
+        if (body !== undefined &&
+            !["GET", "HEAD"].includes(method.toUpperCase())) {
+            options.body = body;
+        }
+
+        return originalFetch(target, options);
+    };
+
+
+    // --------------------------------------------------
+    // XMLHttpRequest / AJAX SUPPORT
+    // --------------------------------------------------
+
+    const OriginalXHR = window.XMLHttpRequest;
+
+    window.XMLHttpRequest = function () {
+        const xhr = new OriginalXHR();
+
+        const originalOpen = xhr.open;
+        const originalSend = xhr.send;
+        const originalSetHeader = xhr.setRequestHeader;
+
+        let originalURL = "";
+        let method = "GET";
+        let customHeaders = {};
+
+        xhr.open = function (m, url, async, user, password) {
+            method = String(m).toUpperCase();
+            originalURL = String(url);
+            customHeaders = {};
+
+            const proxied = resolveURL(originalURL);
+
+            return originalOpen.call(
+                xhr,
+                method,
+                proxied,
+                async !== false,
+                user,
+                password
+            );
+        };
+
+        xhr.setRequestHeader = function (name, value) {
+            customHeaders[name] = value;
+        };
+
+        xhr.send = function (body) {
+            originalSetHeader.call(
+                xhr,
+                "X-PyProxy-Headers",
+                encodeHeaders(customHeaders)
+            );
+
+            return originalSend.call(xhr, body);
+        };
+
+        return xhr;
+    };
+
+
+    // Preserve the original prototype and constants.
+    window.XMLHttpRequest.prototype = OriginalXHR.prototype;
+
+    Object.keys(OriginalXHR).forEach(key => {
+        try {
+            window.XMLHttpRequest[key] = OriginalXHR[key];
+        } catch (_) {}
+    });
+
+})();
+"""
+
+
+# --------------------------------------------------
+# MAIN HTML
+# --------------------------------------------------
 
 HTML = """
 <!DOCTYPE html>
@@ -86,6 +276,10 @@ small { color:#777; display:block; margin-top:20px; }
 """
 
 
+# --------------------------------------------------
+# URL HANDLING
+# --------------------------------------------------
+
 def normalize_url(url):
     url = (url or "").strip()
 
@@ -110,6 +304,9 @@ def normalize_url(url):
 
 
 def check_host(host):
+    if not host:
+        raise ValueError("Missing hostname")
+
     addresses = socket.getaddrinfo(
         host, None, type=socket.SOCK_STREAM
     )
@@ -144,6 +341,10 @@ def proxy_url(url):
     return "/fetch?url=" + quote(url, safe="")
 
 
+# --------------------------------------------------
+# CSS REWRITING
+# --------------------------------------------------
+
 def rewrite_css(css, base):
     def replace(match):
         value = match.group(1).strip("\"' ")
@@ -163,13 +364,28 @@ def rewrite_css(css, base):
     )
 
 
+# --------------------------------------------------
+# HTML REWRITING
+# --------------------------------------------------
+
 def rewrite_html(content, base):
     soup = BeautifulSoup(content, "html.parser")
 
+    # Remove restrictive CSP meta tags.
     for tag in soup.find_all("meta"):
         if tag.get("http-equiv", "").lower() == \
                 "content-security-policy":
             tag.decompose()
+
+    # Set the original upstream base URL.
+    base_tag = soup.find("base")
+
+    if base_tag:
+        base_tag["href"] = base
+    else:
+        base_tag = soup.new_tag("base", href=base)
+        if soup.head:
+            soup.head.insert(0, base_tag)
 
     attributes = {
         "a": ["href"],
@@ -200,8 +416,7 @@ def rewrite_html(content, base):
                     urljoin(base, value)
                 )
 
-    # IMPORTANT: Rewrite forms separately.
-    # This fixes Google's search form.
+    # Rewrite forms.
     for form in soup.find_all("form"):
         action = form.get("action") or base
         destination = urljoin(base, action)
@@ -212,6 +427,7 @@ def rewrite_html(content, base):
 
         form.attrs.pop("target", None)
 
+    # Inline CSS.
     for tag in soup.find_all(style=True):
         tag["style"] = rewrite_css(tag["style"], base)
 
@@ -221,33 +437,69 @@ def rewrite_html(content, base):
                 rewrite_css(tag.string, base)
             )
 
+    # Inject JavaScript before website scripts execute.
+    if not soup.head:
+        soup.insert(0, soup.new_tag("head"))
+
+    shim = soup.new_tag("script")
+    shim.string = (
+        "window.__PYPROXY_BASE__ = " +
+        json.dumps(base) + ";\n" +
+        JS_SHIM
+    )
+
+    soup.head.insert(0, shim)
+
     return str(soup)
 
 
-def make_upstream_response(target, method="GET", data=None):
+# --------------------------------------------------
+# UPSTREAM REQUEST ENGINE
+# --------------------------------------------------
+
+def make_upstream_response(
+    target,
+    method="GET",
+    data=None,
+    headers=None
+):
     sid, session = get_session()
 
+    target = normalize_url(target)
     check_host(urlparse(target).hostname)
 
-    if method == "POST":
-        upstream = session.post(
-            target,
-            data=data,
-            timeout=25,
-            allow_redirects=True
-        )
-    else:
-        upstream = session.get(
-            target,
-            timeout=25,
-            allow_redirects=True
-        )
+    safe_headers = {}
 
-    # Check the final destination too.
+    blocked_headers = {
+        "host",
+        "cookie",
+        "origin",
+        "referer",
+        "content-length",
+        "connection",
+        "transfer-encoding",
+        "x-pyproxy-headers"
+    }
+
+    for key, value in (headers or {}).items():
+        if key.lower() not in blocked_headers:
+            safe_headers[key] = value
+
+    upstream = session.request(
+        method=method,
+        url=target,
+        data=data,
+        headers=safe_headers,
+        timeout=30,
+        allow_redirects=True
+    )
+
+    # Check final redirect destination.
     check_host(urlparse(upstream.url).hostname)
 
     content_type = upstream.headers.get(
-        "Content-Type", "application/octet-stream"
+        "Content-Type",
+        "application/octet-stream"
     )
 
     body = upstream.content
@@ -294,10 +546,46 @@ def make_upstream_response(target, method="GET", data=None):
     return response
 
 
+# --------------------------------------------------
+# DECODE JAVASCRIPT REQUEST HEADERS
+# --------------------------------------------------
+
+def get_proxy_headers():
+    encoded = request.headers.get(
+        "X-PyProxy-Headers", ""
+    )
+
+    if not encoded:
+        return {}
+
+    try:
+        decoded = base64.b64decode(
+            encoded
+        ).decode("utf-8")
+
+        headers = json.loads(decoded)
+
+        if not isinstance(headers, dict):
+            return {}
+
+        return headers
+
+    except Exception:
+        return {}
+
+
+# --------------------------------------------------
+# HOME
+# --------------------------------------------------
+
 @app.route("/")
 def home():
     return redirect(proxy_url(HOME))
 
+
+# --------------------------------------------------
+# NAVIGATION / GOOGLE SEARCH
+# --------------------------------------------------
 
 @app.route("/navigate")
 def navigate():
@@ -306,7 +594,6 @@ def navigate():
     if not query:
         return redirect("/")
 
-    # Detect a URL or perform a Google search.
     if re.match(
         r"^(https?://|www\.)",
         query,
@@ -323,26 +610,36 @@ def navigate():
     return redirect(proxy_url(target))
 
 
+# --------------------------------------------------
+# FORM SUBMISSIONS
+# --------------------------------------------------
+
 @app.route("/submit", methods=["GET", "POST"])
 def submit():
-    target = request.values.get("target", "").strip()
+    target = request.values.get(
+        "target", ""
+    ).strip()
 
-    if not target and request.method == "GET" and "q" in request.args:
-        target = "https://www.google.com/search?" + request.query_string.decode()
-        return redirect(proxy_url(target))
+    if not target:
+        return Response(
+            "Missing form destination",
+            status=400
+        )
 
     try:
         target = normalize_url(target)
 
         if request.method == "GET":
-            # Keep existing URL parameters and append form fields.
             params = request.args.to_dict(flat=False)
             params.pop("target", None)
 
             parsed = urlparse(target)
-            from urllib.parse import parse_qsl, urlunparse
 
-            existing = parse_qsl(parsed.query, keep_blank_values=True)
+            existing = parse_qsl(
+                parsed.query,
+                keep_blank_values=True
+            )
+
             new_params = [
                 (key, value)
                 for key, values in params.items()
@@ -357,12 +654,11 @@ def submit():
 
             return make_upstream_response(target)
 
-        else:
-            return make_upstream_response(
-                target,
-                method="POST",
-                data=request.form
-            )
+        return make_upstream_response(
+            target,
+            method="POST",
+            data=request.form
+        )
 
     except Exception as e:
         return Response(
@@ -371,12 +667,17 @@ def submit():
         )
 
 
+# --------------------------------------------------
+# NORMAL RESOURCE FETCHING
+# --------------------------------------------------
+
 @app.route("/fetch")
 def fetch():
     target = request.args.get("url", "")
 
     try:
         target = normalize_url(target)
+
         return make_upstream_response(target)
 
     except requests.RequestException as e:
@@ -392,11 +693,62 @@ def fetch():
         )
 
 
+# --------------------------------------------------
+# JAVASCRIPT API REQUESTS
+# --------------------------------------------------
+
+@app.route(
+    "/request",
+    methods=[
+        "GET", "POST", "PUT",
+        "PATCH", "DELETE", "HEAD", "OPTIONS"
+    ]
+)
+def javascript_request():
+    target = request.args.get("url", "")
+
+    try:
+        target = normalize_url(target)
+
+        headers = get_proxy_headers()
+
+        # Preserve binary and JSON request bodies.
+        body = request.get_data()
+
+        if request.method in ("GET", "HEAD"):
+            body = None
+
+        return make_upstream_response(
+            target,
+            method=request.method,
+            data=body,
+            headers=headers
+        )
+
+    except requests.RequestException as e:
+        return Response(
+            "JavaScript request failed: " + str(e),
+            status=502
+        )
+
+    except Exception as e:
+        return Response(
+            "JavaScript proxy error: " + str(e),
+            status=400
+        )
+
+
+# --------------------------------------------------
+# START SERVER
+# --------------------------------------------------
+
 if __name__ == "__main__":
     print("=" * 40)
     print("PyProxy")
     print("http://127.0.0.1:5000")
-    print("Default homepage: Google")
+    print("JavaScript compatibility: enabled")
+    print("Fetch / XHR: enabled")
+    print("GET / POST / PUT / PATCH / DELETE: enabled")
     print("=" * 40)
 
     app.run(
