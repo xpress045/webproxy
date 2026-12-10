@@ -2,7 +2,7 @@
 {
   "version": 2,
   "functions": {
-    "proxy.py": {
+    "local.py": {
       "maxDuration": 15
     }
   }
