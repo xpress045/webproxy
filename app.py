@@ -368,24 +368,19 @@ def rewrite_css(css, base):
 # HTML REWRITING
 # --------------------------------------------------
 
+
 def rewrite_html(content, base):
     soup = BeautifulSoup(content, "html.parser")
 
-    # Remove restrictive CSP meta tags.
+    # Remove CSP meta policies.
     for tag in soup.find_all("meta"):
-        if tag.get("http-equiv", "").lower() == \
-                "content-security-policy":
+        if tag.get("http-equiv", "").lower() == "content-security-policy":
             tag.decompose()
 
-    # Set the original upstream base URL.
-    base_tag = soup.find("base")
-
-    if base_tag:
-        base_tag["href"] = base
-    else:
-        base_tag = soup.new_tag("base", href=base)
-        if soup.head:
-            soup.head.insert(0, base_tag)
+    # IMPORTANT:
+    # Do NOT insert <base href="...">.
+    # It makes /fetch and /submit resolve to the upstream website
+    # instead of localhost.
 
     attributes = {
         "a": ["href"],
@@ -412,11 +407,9 @@ def rewrite_html(content, base):
                 )):
                     continue
 
-                tag[attr] = proxy_url(
-                    urljoin(base, value)
-                )
+                tag[attr] = proxy_url(urljoin(base, value))
 
-    # Rewrite forms.
+    # Forms always submit to the local proxy.
     for form in soup.find_all("form"):
         action = form.get("action") or base
         destination = urljoin(base, action)
@@ -427,7 +420,7 @@ def rewrite_html(content, base):
 
         form.attrs.pop("target", None)
 
-    # Inline CSS.
+    # Rewrite CSS.
     for tag in soup.find_all(style=True):
         tag["style"] = rewrite_css(tag["style"], base)
 
@@ -437,7 +430,7 @@ def rewrite_html(content, base):
                 rewrite_css(tag.string, base)
             )
 
-    # Inject JavaScript before website scripts execute.
+    # Inject JavaScript compatibility layer.
     if not soup.head:
         soup.insert(0, soup.new_tag("head"))
 
@@ -451,6 +444,7 @@ def rewrite_html(content, base):
     soup.head.insert(0, shim)
 
     return str(soup)
+
 
 
 # --------------------------------------------------
