@@ -12,7 +12,7 @@ app = Flask(__name__)
 
 sessions = {}
 
-HOME = "https://www.startpage.com/"
+HOME = "https://www.startpage.com/do/mypage.pl?prfe=9b706ede041a0ad0a9fe8fae9a602ee0d9471859ced1c11030908424d7204778948bf75accb9e95f847a4afba996effb7b67f3a527997fba1311aa09fea980becabe97928431b84e4580e0e2718f1cfa"
 
 HTML = """
 <!DOCTYPE html>
