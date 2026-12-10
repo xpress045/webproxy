@@ -1,0 +1,9 @@
+
+{
+  "version": 2,
+  "functions": {
+    "proxy.py": {
+      "maxDuration": 15
+    }
+  }
+}
